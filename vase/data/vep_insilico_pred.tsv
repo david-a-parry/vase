@@ -40,6 +40,7 @@ SIFT_pred	D	default
 SIFT_pred	T	valid
 #scores
 CADD_phred	10	score
+CADD_PHRED	10	score
 Eigen-phred	10	score
 fathmm-MKL_coding_score	0.5	score
 FATHMM_score	0	score	lower=damaging
