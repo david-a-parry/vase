@@ -244,7 +244,7 @@ class SampleFilter(object):
             elif control_filter.ad_over_threshold is not None:
                 # check hom ref for ALT allele counts
                 if control_filter.ad_over_threshold(record.samples, s, allele):
-                    if 'AD' not in record.format or gts[s]['AD'] != (None,):
+                    if ('AD' not in record.format and 'LAD' not in record.format) or ('AD' in record.format and gts[s]['AD'] != (None,)) or ('LAD' in record.format and gts[s]['LAD'] != (None,)):
                         if self.n_controls:
                             control_matches += 1
                         else:
@@ -353,7 +353,7 @@ class SampleFilter(object):
             con_hom_ab = hom_ab
         self.con_gt_filter = GtFilter(self.vcf, gq=con_gq, dp=con_dp,
                                       max_dp=con_max_dp, het_ab=con_het_ab,
-                                      hom_ab=hom_ab, ref_ab_filter=con_ref_ab)
+                                      hom_ab=con_hom_ab, ref_ab_filter=con_ref_ab)
         self.gt_fields.update(self.con_gt_filter.fields)
         if sv_gq is None:
             sv_gq = gq
@@ -468,6 +468,8 @@ class GtFilter(object):
             if het_ab or hom_ab:
                 if ab_field == 'AD':
                     self.ab_filter = self._ab_filter_ad
+                elif ab_field == 'LAD':
+                    self.ab_filter = self._ab_filter_lad
                 elif ab_field == 'RO' or ab_field == 'NR':
                     self.ab_filter = self._ab_filter_ro
             self.gt_is_ok = self._gt_is_ok
@@ -476,6 +478,8 @@ class GtFilter(object):
                 ab_field = self._check_header_fields(vcf)
             if ab_field == 'AD':
                 self.ad_over_threshold = self._alt_ad_over_threshold
+            elif ab_field == 'LAD':
+                self.ad_over_threshold = self._alt_lad_over_threshold
             elif ab_field == 'RO' or ab_field == 'NR':
                 self.ad_over_threshold = self._alt_ao_over_threshold
 
@@ -496,6 +500,30 @@ class GtFilter(object):
             ab = float(al_dp)/dp
             if ab > self.ref_ab_filter:  # ALT/REF read counts > threshold
                 return True  # filter
+        return False
+
+
+
+    def _alt_lad_over_threshold(self, gts, sample, allele):
+        lad = gts[sample].get('LAD', (None,))
+        if lad == (None,):  # no LAD values - assume OK
+            return True
+
+        gt = gts[sample]['GT']
+
+        # Hom-ref LAD has only one value: LAD[0] is the reference depth.
+        if gt == (0, 0) or gt == (0,):
+            al_dp = 0
+        else:
+            # LAD excludes unobserved alleles; in a biallelic het or hom-alt
+            # call, the final LAD value is the alternate depth.
+            al_dp = lad[-1] if len(lad) > 1 else 0
+
+        dp = sum(x for x in lad if x is not None)
+        if dp > 0 and al_dp is not None:
+            ab = float(al_dp) / dp
+            if ab > self.ref_ab_filter:
+                return True
         return False
 
     def _alt_ao_over_threshold(self, gts, sample, allele):
@@ -532,6 +560,29 @@ class GtFilter(object):
             if is_hom_alt and self.hom_ab and ab < self.hom_ab:
                 return False  # filter
         return True  # do not filter
+
+
+    def _ab_filter_lad(self, gts, sample, allele):
+        ### LAD filtering assumes that the last value in LAD is the alternate allele depth, and all other values are reference allele depths. This is true for biallelic variants, but may not be true for multiallelic variants so would mess up on most somatic variants.``
+        lad = gts[sample].get('LAD', (None,))
+        if lad == (None,):
+            return True
+
+        gt = gts[sample]['GT']
+        dp = sum(x for x in lad if x is not None)
+
+        if 0 not in gt and allele in gt:
+            # 1/1 homozygous alternate
+            al_dp = lad[-1]
+            if al_dp is not None and dp > 0 and self.hom_ab:
+                return float(al_dp) / dp >= self.hom_ab
+        elif allele in gt:
+            # 0/1 heterozygous
+            al_dp = lad[-1]
+            if al_dp is not None and dp > 0 and self.het_ab:
+                return float(al_dp) / dp >= self.het_ab
+
+        return True
 
     def _ab_filter_ro(self, gts, sample, allele):
         aos = gts[sample].get(self._format_alt_dp, (None,))
@@ -597,6 +648,9 @@ class GtFilter(object):
             if 'AD' in vcf.header.formats:
                 self.fields.append('AD')
                 return 'AD'
+            elif 'LAD' in vcf.header.formats:
+                self.fields.append('LAD')
+                return 'LAD'
             elif ('AO' in vcf.header.formats and 'RO' in vcf.header.formats):
                 self.fields.append('AO')
                 self.fields.append('RO')
@@ -611,7 +665,7 @@ class GtFilter(object):
                 return 'NR'
             else:
                 warnings.warn("Genotype filtering on allele balance is " +
-                              "set but neither 'AD' nor standard supported " +
+                              "set but neither 'AD', 'LAD', nor standard supported " +
                               "FORMAT fields from Freebayes or Platypus are " +
                               "defined in your VCF header.")
         return None
