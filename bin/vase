@@ -895,6 +895,15 @@ SpliceAI delta cutoffs. Default behaviour is to
 retain variants if they meet --splice_ai_min_delta
 irrespective of CADD cutoffs.''')
 
+    file_args.add_argument(
+'--mount', metavar='FILE', help=
+'''If running this program on a HPC system using
+AWS s3 buckets, use this variable to force mounting
+of the bucket as vase does not natively handle s3 buckets.
+Files mounted this way will then need to be referred to
+with local paths. Implemented for use with GEL 100KGP
+CloudOS to make files in public_data_resources accessible''')
+
     #args for sample based filtering
     sample_args.add_argument(
 '--cases', '-cases', default=[], nargs='+', metavar='SAMPLE_ID', help=
