@@ -2,13 +2,26 @@ import gzip
 import logging
 from collections import defaultdict
 from .vcf_reader import VcfReader
-
+import math
 
 pre_scored_fields = ["SYMBOL", "DS_AG", "DS_AL", "DS_DG", "DS_DL", "DP_AG",
                      "DP_AL", "DP_DG", "DP_DL"]
 annot_order = ["ALLELE", "SYMBOL", "DS_AG", "DS_AL", "DS_DG", "DS_DL", "DP_AG",
                "DP_AL", "DP_DG", "DP_DL"]
 
+
+def to_float_or_none(v):
+    if v is None:
+        return None
+    if isinstance(v, str):
+        v = v.strip()
+        if v in {"", ".", "NaN", "nan"}:
+            return None
+    try:
+        f = float(v)
+        return None if math.isnan(f) else f
+    except (TypeError, ValueError):
+        return None
 
 def filter_on_splice_ai(record, min_delta=None, max_delta=None,
                         check_symbol=False, canonical_csq=False,
@@ -21,14 +34,39 @@ def filter_on_splice_ai(record, min_delta=None, max_delta=None,
         keep_csq = [False] * len(csq)
         symbol_k = 'Gene_Name' if snpeff_mode else 'SYMBOL'
     if 'SpliceAI' not in record.record.info:
-        return keep_alleles, keep_csq
+        if 'SpliceAI_pred_DS_AG' not in csq[0]:
+            return keep_alleles, keep_csq
     info_dicts = list()
-    for s in record.record.info['SpliceAI']:
-        scores = s.split('|')
-        idict = dict((k, v) for k, v in zip(annot_order, scores))
-        idict.update(dict((k, float(idict[k])) if idict[k] != '.' else
-                          (k, None) for k in annot_order[2:6]))
-        info_dicts.append(idict)
+    try:
+        for s in record.record.info['SpliceAI']: ## update this to handle both per-variant and per-allele annotations
+            scores = s.split('|')
+            idict = dict((k, v) for k, v in zip(annot_order, scores))
+            idict.update(dict((k, float(idict[k])) if idict[k] != '.' else
+                            (k, None) for k in annot_order[2:6]))
+            info_dicts.append(idict)
+    except KeyError:
+        pass # ignore if not annotated by either per-transcript or per-variant, one of the two passes since otherwise the prev exit wouldve triggered
+    try:
+        for i in csq:
+            keys = ['DS_AG', 'DS_AL', 'DS_DG', 'DS_DL']
+            
+            DS_AG, DS_AL, DS_DG, DS_DL = (
+                to_float_or_none(i.get(f'SpliceAI_pred_{k}'))
+                for k in keys
+            )
+
+            idict = {
+                'ALLELE': i['Allele'],
+                'SYMBOL': i[symbol_k],
+                'DS_AG': DS_AG,
+                'DS_AL': DS_AL,
+                'DS_DG': DS_DG,
+                'DS_DL': DS_DL
+            }
+
+            info_dicts.append(idict)
+    except KeyError:
+        pass
     for i in range(1, len(record.record.alleles)):
         if check_symbol:
             i_csqs = [(n, x) for n, x in enumerate(csq) if x['alt_index'] == i]
@@ -215,6 +253,46 @@ class SpliceAiFilter(object):
                                 info_dict[annot_order[i]].append(None)
         return info_strings, info_dict
 
+    def _get_csq_annotations(self, csq, alt_allele, alt_index, snpeff_mode=False):
+        '''
+            Extract SpliceAI predictions from CSQ/ANN annotations for a specific
+            allele.
+
+            Returns:
+                info_strings: List of formatted annotation strings
+                info_dict: Dict mapping field names to lists of values
+        '''
+        info_strings = []
+        info_dict = defaultdict(list)
+        symbol_k = 'Gene_Name' if snpeff_mode else 'SYMBOL'
+        keys = ['DS_AG', 'DS_AL', 'DS_DG', 'DS_DL']
+        
+        for csq_entry in csq:
+            # Match by allele and alt_index
+            if csq_entry.get('Allele') != alt_allele:
+                continue
+            if csq_entry.get('alt_index', None) != alt_index + 1:
+                continue
+            
+            # Extract SpliceAI predictions from CSQ fields
+            predictions = [to_float_or_none(csq_entry.get(f'SpliceAI_pred_{k}'))
+                          for k in keys]
+            
+            # Only proceed if at least one prediction exists
+            if any(p is not None for p in predictions):
+                symbol = csq_entry.get(symbol_k, '.')
+                info_strings.append('|'.join(
+                    str(p) if p is not None else '.'
+                    for p in [symbol] + predictions
+                ))
+                info_dict['SYMBOL'].append(symbol)
+                for k, p in zip(keys, predictions):
+                    info_dict[k].append(p)
+        
+        if info_strings:
+            return info_strings, info_dict
+        return None, None
+
     def _search_annotations(self, alt_allele, overlaps):
         i_dict = defaultdict(list)
         i_strings = []
@@ -276,6 +354,14 @@ class SpliceAiFilter(object):
         for i in range(len(record.DECOMPOSED_ALLELES)):
             info_strings, info_dict = self._search_annotations(
                 record.DECOMPOSED_ALLELES[i], overlaps)
+            
+            # Attempt to get annotations from CSQ field if not found in external VCFs
+            if info_dict is None and csq:
+                csq_strings, csq_dict = self._get_csq_annotations(
+                    csq, record.DECOMPOSED_ALLELES[i], i, snpeff_mode)
+                if csq_dict is not None:
+                    info_strings, info_dict = csq_strings, csq_dict
+            
             if info_dict is None:
                 if self.to_score_file:
                     self._write_for_scoring(record, i)
